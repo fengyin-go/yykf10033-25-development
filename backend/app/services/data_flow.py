@@ -100,55 +100,105 @@ def flow_02_risk_to_approval(risk_id: int) -> dict[str, Any] | None:
 # Flow-03: 审批通过后自动触发合同签订和抵押物关联
 # ---------------------------------------------------------------------------
 def flow_03_approval_to_contract_collateral(approval_id: int) -> dict[str, Any] | None:
-    """审批流程(approval)「已通过」后自动触发合同签订(contract)和抵押物管理(collateral)关联。
+    """审批流程(approval)「已通过」后自动触发合同签订(contract)或补产权证明入口。
 
     触发条件：approval 状态变更为"已通过"。
     执行步骤：
-      1. 读取审批记录，提取关联申请信息。
-      2. 在 contract 表创建"草稿"状态合同记录。
-      3. 在 collateral 表创建"草稿"状态抵押物记录。
-    返回：包含合同和抵押物创建结果的字典，若审批不存在则返回 None。
+      1. 读取审批记录，解析本案申请。
+      2. 需要抵押的案件必须先有本案有效的产权核验结果，才创建合同并发约；
+         缺产权证明时改为生成"待补"抵押物和产权核验/收件待办，且不发约。
+      3. 已确认按无抵押产品承做的案件照常创建合同，不因缺产权号阻断。
+    返回：包含合同/抵押物创建结果的字典，若审批不存在则返回 None。
     """
+    from app.services import property_workflow as flow
+
     approval = _get_store().find("approval", approval_id)
     if approval is None:
         return None
-    linked_app = approval.get("关联申请", "")
-    # 创建合同
-    rows_contract = _get_store().rows("contract")
-    contract_no = f"CONT-{_next_id('contract'):04d}"
-    new_contract = {
-        "id": _next_id("contract"),
-        "status": "草稿",
-        "pending": True,
-        "abnormal": False,
-        "关联申请": linked_app,
-        "合同编号": contract_no,
-        "借款金额": 0,
-        "年利率": "待定",
-        "还款方式": "等额本息",
-        "签约日期": _today(),
-        "合同状态": "待签订",
-        "备注说明": f"由审批#{approval_id}通过自动触发创建",
-    }
-    rows_contract.append(new_contract)
-    # 创建抵押物管理记录
-    rows_collateral = _get_store().rows("collateral")
-    new_collateral = {
-        "id": _next_id("collateral"),
-        "status": "草稿",
-        "pending": True,
-        "abnormal": False,
-        "关联申请": linked_app,
-        "抵押物类型": "房产",
-        "评估价值": "待评估",
-        "抵押率": "70%",
-        "登记日期": _today(),
-        "解押日期": "—",
-        "权属状态": "待登记",
-        "备注说明": f"由审批#{approval_id}通过自动触发关联",
-    }
-    rows_collateral.append(new_collateral)
-    return {"contract": new_contract, "collateral": new_collateral}
+    application = flow.get_application(approval)
+    if application is None or not (
+        flow.requires_property_verify(application) or flow.is_no_collateral(application)
+    ):
+        # 历史样例/未配置抵押方式的审批，保留原来的草稿联动。
+        linked_app = approval.get("关联申请", "")
+        rows_contract = _get_store().rows("contract")
+        contract_no = f"CONT-{_next_id('contract'):04d}"
+        new_contract = {
+            "id": _next_id("contract"),
+            "status": "草稿",
+            "pending": True,
+            "abnormal": False,
+            "关联申请": linked_app,
+            "合同编号": contract_no,
+            "借款金额": 0,
+            "年利率": "待定",
+            "还款方式": "等额本息",
+            "签约日期": _today(),
+            "合同状态": "待签订",
+            "备注说明": f"由审批#{approval_id}通过自动触发创建",
+        }
+        rows_contract.append(new_contract)
+        rows_collateral = _get_store().rows("collateral")
+        new_collateral = {
+            "id": _next_id("collateral"),
+            "status": "草稿",
+            "pending": True,
+            "abnormal": False,
+            "关联申请": linked_app,
+            "抵押物类型": "房产",
+            "评估价值": "待评估",
+            "抵押率": "70%",
+            "登记日期": _today(),
+            "解押日期": "—",
+            "权属状态": "待登记",
+            "备注说明": f"由审批#{approval_id}通过自动触发关联",
+        }
+        rows_collateral.append(new_collateral)
+        return {"contract": new_contract, "collateral": new_collateral}
+
+    if flow.requires_property_verify(application) and flow.valid_verification(application) is None:
+        collateral = flow.ensure_collateral(
+            application, approval_id=approval_id, pending_supplement=True)
+        verify_entry = flow.ensure_verification(application)
+        intake = flow.ensure_intake(application)
+        return {
+            "contract": None,
+            "collateral": collateral,
+            "property_verify": verify_entry,
+            "document_intake": intake or None,
+            "reason": "缺少本案有效的产权核验结果，空草稿不能替代产权证明",
+        }
+
+    contract = flow.create_contract(application, approval_id=approval_id)
+    collateral = None
+    if flow.requires_property_verify(application):
+        collateral = flow.ensure_collateral(application, approval_id=approval_id)
+        collateral["status"] = "待审核"
+        collateral["权属状态"] = "产权已核验待登记"
+        collateral["产权核验结果"] = "已核验"
+    return {"contract": contract, "collateral": collateral}
+
+
+def issue_contract_after_verification(application: dict[str, Any]) -> dict[str, Any] | None:
+    """产权核验通过并回写审批后，审批同步开放发约（只能由核验结果触发一次）。"""
+    from app.services import property_workflow as flow
+
+    approval = flow.find_approval(application)
+    if approval is None:
+        return None
+    if approval.get("status") != "已通过":
+        return None
+    if approval.get("合同已发约"):
+        return None
+    contract = flow.create_contract(
+        application,
+        approval_id=approval.get("id"),
+        note="产权核验通过后由审批开放发约",
+    )
+    approval["合同已发约"] = True
+    approval["合同编号"] = contract.get("合同编号", "")
+    return contract
+
 
 
 # ---------------------------------------------------------------------------

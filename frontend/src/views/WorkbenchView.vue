@@ -56,7 +56,7 @@
               class="link"
               type="button"
               :data-testid="`action-${row.id}-${action}`"
-              @click="runAction(action, row)"
+              @click="startAction(action, row)"
             >
               {{ action }}
             </button>
@@ -69,6 +69,23 @@
         </tr>
       </tbody>
     </table>
+
+    <div v-if="actionDialog" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitAction">
+        <h3>{{ actionDialog.action }} · 第 {{ actionDialog.rowId }} 条</h3>
+        <p class="page-desc">{{ actionDialog.hint }}</p>
+        <label v-for="field in actionDialog.fields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="actionValues[field]" :data-testid="`action-input-${field}`" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="actionDialog = null">取消</button>
+          <button class="btn primary" data-testid="submit-action" type="submit" :disabled="acting">
+            {{ acting ? '提交中…' : '确认' }}
+          </button>
+        </div>
+      </form>
+    </div>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -141,10 +158,19 @@ const CROSS_FLOW_MAP: Record<string, { label: string; targets: Array<{ key: stri
     targets: [{ key: 'approval', name: '审批流程', desc: '风评通过后创建审批流程' }],
   },
   approval: {
-    label: '审批通过后触发合同和抵押物关联',
+    label: '审批通过后发约；缺产权证明转入待补证',
     targets: [
-      { key: 'contract', name: '合同签订', desc: '审批通过后自动创建合同' },
-      { key: 'collateral', name: '抵押物管理', desc: '审批通过后关联抵押物' },
+      { key: 'contract', name: '合同签订', desc: '有有效产权核验或无抵押案才发约' },
+      { key: 'collateral', name: '抵押物管理', desc: '需要抵押时关联抵押物' },
+      { key: 'property_verify', name: '产权核验', desc: '缺产权证明时生成待核验入口' },
+      { key: 'document_intake', name: '收件待办', desc: '抵押登记人或原受理经办可领取' },
+    ],
+  },
+  property_verify: {
+    label: '确权结论回写原审批待办',
+    targets: [
+      { key: 'approval', name: '审批流程', desc: '审批同步开放发约' },
+      { key: 'contract', name: '合同签订', desc: '核验通过后由审批发约' },
     ],
   },
   contract: {
@@ -205,6 +231,7 @@ const crossFlowData = computed(() => {
             contract: '已生效',
             repayment: '逾期中',
             review_report: '已审核',
+            property_verify: '已核验',
           }
           return row.status === (triggers[props.moduleKey] || '')
         }).length,
@@ -252,14 +279,67 @@ async function submitCreate() {
   }
 }
 
-async function runAction(action: string, row: EntryRow) {
+async function runAction(
+  action: string,
+  row: EntryRow,
+  values: Record<string, string> = {},
+): Promise<boolean> {
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, values)
     if (!result.ok) throw new Error(result.message)
     await reload()
+    return true
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+    return false
+  }
+}
+
+// 需要补充信息的动作（领件人、产权证号、车辆识别代号等）先弹窗再提交。
+const ACTION_INPUTS: Record<string, { fields: string[]; hint: string }> = {
+  '领取收件': {
+    fields: ['领取人'],
+    hint: '仅抵押登记人或原受理经办可领取；只收到押品照片时产权证明仍待补交。',
+  },
+  '登记收件': {
+    fields: ['材料', '产权证号', '车辆识别代号'],
+    hint: '产权证明送达后才可登记收件，产权证号必须对应本案实际车辆。',
+  },
+  '退回材料': { fields: ['原因'], hint: '说明材料退回原因。' },
+  '核验产权': {
+    fields: ['核验人', '产权证号', '车辆识别代号'],
+    hint: '核验本案实际车辆产权，结论回写原审批待办后才开放发约。',
+  },
+  '退回补证': { fields: ['原因'], hint: '说明缺证原因，退回后审批保持待补证。' },
+}
+const actionDialog = ref<{ action: string; rowId: number; fields: string[]; hint: string } | null>(null)
+const actionValues = ref<Record<string, string>>({})
+const acting = ref(false)
+
+function startAction(action: string, row: EntryRow) {
+  errorMessage.value = ''
+  const spec = ACTION_INPUTS[action]
+  if (!spec) {
+    void runAction(action, row)
+    return
+  }
+  actionValues.value = Object.fromEntries(
+    spec.fields.map((field) => [field, field === '车辆识别代号' ? String(row['车辆识别代号'] ?? '') : '']),
+  )
+  actionDialog.value = { action, rowId: Number(row.id), ...spec }
+}
+
+async function submitAction() {
+  if (!actionDialog.value) return
+  acting.value = true
+  const { action, rowId } = actionDialog.value
+  try {
+    const ok = await runAction(action, { id: rowId } as EntryRow, { ...actionValues.value })
+    // 失败时保留弹窗和已填内容，方便改正产权证号后重试。
+    if (ok) actionDialog.value = null
+  } finally {
+    acting.value = false
   }
 }
 

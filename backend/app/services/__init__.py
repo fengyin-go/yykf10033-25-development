@@ -22,6 +22,8 @@ from app.services.overdue_penalty import OverduePenaltyService
 from app.services.blacklist import BlacklistService
 from app.services.report import ReportService
 from app.services.internal_audit import InternalAuditService
+from app.services.document_intake import DocumentIntakeService
+from app.services.property_verify import PropertyVerifyService
 
 SERVICES: dict[str, BaseModuleService] = {
     "application": ApplicationService(),
@@ -44,6 +46,8 @@ SERVICES: dict[str, BaseModuleService] = {
     "blacklist": BlacklistService(),
     "report": ReportService(),
     "internal_audit": InternalAuditService(),
+    "document_intake": DocumentIntakeService(),
+    "property_verify": PropertyVerifyService(),
 }
 
 
